@@ -107,6 +107,13 @@ registration, `32` notification on, `36→164` karaoke, `38→166` battery,
 
 **`That is not a Bluetooth address`** — the form expects `AA:BB:CC:DD:EE:FF`.
 
+**`input change refused: invalid input`** — the unit says it has no such
+input. The integration then retries once with the cmd 7 keystroke that this
+model's remote layout uses (Bluetooth `00 A5`, USB `00 84`, CD `00 94`,
+AUX `00 9A`, radio `04 A4`); the log names the model and layout it picked.
+If the retry is also refused, the input really does not exist on your model —
+pick another one from the select.
+
 **`no RFCOMM channel accepted`** — set `channel` to `1`, then `2`, `3` and so
 on. The channel lives in the device's SDP record, which the application
 resolves but this integration scans for. The scan is capped: 20 seconds while

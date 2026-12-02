@@ -20,6 +20,7 @@ from .const import (
     MODEL_NAMES,
     NEW_BT_MODULE_MODELS,
     PLAY_MODE_PAIRS,
+    remocon_type,
 )
 from .rfcomm import Aborted, TransportError, create_transport
 
@@ -62,10 +63,14 @@ class MaxJukeDevice:
 
         self.name = "MAX Juke"
         self.model_id: int | None = None
+        self.region: int = 0
         self.model_name: str | None = None
         self.firmware: str | None = None
         self.connected = False
         self.should_poll = True
+        # Input change we asked for, kept so a rejected cmd 18 can fall back to
+        # the cmd 7 keystroke this model's remote would have used.
+        self._pending_input: tuple[str, int] | None = None
 
         self.state: dict[str, Any] = {
             "volume": None,
@@ -486,11 +491,7 @@ class MaxJukeDevice:
             if protocol.frame_payload(frame)[:1] == b"\x01":
                 _LOGGER.warning("the unit refused the illumination command")
         elif command == protocol.RES_SELECTOR_CHANGE:
-            result = protocol.u8(protocol.frame_payload(frame), 0)
-            if result != protocol.SELECTOR_OK:
-                _LOGGER.warning(
-                    "input change refused: %s",
-                    protocol.SELECTOR_RESULT_NAMES.get(result, result))
+            self._on_selector_change(frame)
         elif command == protocol.RES_CUSTOM_COMMAND:
             if protocol.u8(protocol.frame_payload(frame), 0) == protocol.CUSTOM_BUSY:
                 _LOGGER.info("the unit rejected the volume set, re-reading")
@@ -512,6 +513,7 @@ class MaxJukeDevice:
         if status is None:
             return
         self.model_id = status.model_id
+        self.region = status.region
         self.model_name = MODEL_NAMES.get(status.model_id,
                                           f"Model {status.model_id}")
         if status.selector:
@@ -652,7 +654,48 @@ class MaxJukeDevice:
         if selector is None:
             _LOGGER.warning("unknown input %r", name)
             return
-        await self.send(protocol.set_selector_change(selector))
+        # cmd 18 is the unit's dedicated "set selector" command; the layout
+        # based cmd 7 keystroke is only used if the unit rejects it.
+        self._pending_input = (name, selector)
+        if not await self.send(protocol.set_selector_change(selector)):
+            self._pending_input = None
+
+    @property
+    def remocon_type(self) -> int:
+        """Which remote layout this model uses, 0..17."""
+        if self.model_id is None:
+            return 0
+        return remocon_type(self.model_id, self.region)
+
+    def _on_selector_change(self, frame: bytes) -> None:
+        result = protocol.u8(protocol.frame_payload(frame), 0)
+        pending, self._pending_input = self._pending_input, None
+        if result == protocol.SELECTOR_OK:
+            _LOGGER.debug("input change accepted")
+            return
+        name = pending[0] if pending else "?"
+        selector = pending[1] if pending else -1
+        reason = protocol.SELECTOR_RESULT_NAMES.get(result, result)
+
+        # INVALID_SELECTOR means the unit has no such input.  The application's
+        # own remote switches sources with a cmd 7 keystroke instead, so try
+        # the one this model's layout actually has before giving up.  The
+        # pending entry is already consumed, so this cannot loop.
+        code = protocol.source_code(name, self.remocon_type)
+        if result == protocol.SELECTOR_INVALID and code:
+            _LOGGER.info(
+                "unit refused input %s (selector %s, %s); model %s layout %s, "
+                "retrying with remote keystroke %s",
+                name, selector, reason, self.model_id, self.remocon_type,
+                bytes(code).hex())
+            self.hass.async_create_task(self.send(protocol.remocon_frame(*code)))
+            return
+
+        _LOGGER.warning(
+            "input change to %s refused: %s (selector %s, current %s, "
+            "model %s layout %s)",
+            name, reason, selector, self.get("input"), self.model_id,
+            self.remocon_type)
 
     async def set_play_mode(self, name: str) -> None:
         pair = PLAY_MODE_PAIRS.get(name)

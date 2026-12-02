@@ -442,6 +442,40 @@ def parse_battery(frame: bytes) -> BatteryStatus | None:
     )
 
 # --------------------------------------------------------------------------- #
+# cmd 7 source-switch payloads, keyed by remote layout 0..17.
+# A layout with no entry has no such button.  Extracted verbatim from
+# RemoconButtonItem: the application's on-screen remote sends exactly these to
+# change the main source, and this is the fallback when the unit rejects
+# cmd 18 with "invalid selector" (because that layout has no such input).
+# --------------------------------------------------------------------------- #
+_SOURCE_BLUETOOTH = {t: (0x00, 0xA5) for t in
+                     (1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17)}
+_SOURCE_USB = {0: (0x1C, 0xCB)}
+_SOURCE_USB.update({t: (0x00, 0x84) for t in
+                    (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)})
+_SOURCE_CD = {0: (0x0A, 0x0A), 1: (0x00, 0x94), 4: (0x00, 0xA3),
+              6: (0x00, 0x94)}
+_SOURCE_AUX = {3: (0x00, 0x9A)}
+_SOURCE_RADIO = {t: (0x04, 0xA4) for t in
+                 (0, 1, 2, 4, 6, 7, 8, 9, 10, 11, 12, 13)}
+_SOURCE_RADIO[5] = (0x00, 0x94)
+
+SOURCE_BUTTONS: dict[str, dict[int, tuple[int, int]]] = {
+    "Bluetooth": _SOURCE_BLUETOOTH,
+    "USB A": _SOURCE_USB,
+    "CD": _SOURCE_CD,
+    "AUX 1": _SOURCE_AUX,
+    "FM": _SOURCE_RADIO,
+}
+
+
+def source_code(name: str, layout: int) -> tuple[int, int] | None:
+    """The cmd 7 keystroke that selects ``name`` on this remote layout."""
+    payload = SOURCE_BUTTONS.get(name, {}).get(layout)
+    return tuple(payload) if payload else None
+
+
+# --------------------------------------------------------------------------- #
 # Input selection (cmd 18 -> 146)
 # --------------------------------------------------------------------------- #
 

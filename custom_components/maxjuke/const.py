@@ -20,6 +20,58 @@ VOLUME_METHODS = ["auto", "step", "absolute"]
 # instead of the +/-1 keystrokes.  CheckModelUtil.isNewBTModuleModel.
 NEW_BT_MODULE_MODELS = frozenset({57, 58, 66, 67, 68})
 
+# CheckModelUtil.SINGLE_USB_DEVICE - these label the single port "USB" (id 4)
+# instead of offering USB A and USB B separately.
+SINGLE_USB_DEVICES = frozenset({31, 33, 34, 40, 41, 42, 43, 44, 52, 55, 56,
+                                59, 60, 61, 64, 65, 69})
+
+# CheckModelUtil.INTERNAL_MEMORY_NOT_SUPPORT_DEVICE
+NO_INTERNAL_MEMORY = frozenset({20, 27, 28, 29, 30, 31, 32, 33, 34, 35, 40, 41,
+                                42, 43, 44, 46, 47, 49, 50, 52, 54, 55, 56, 57,
+                                58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69})
+
+
+def remocon_type(model_id: int, region: int = 0) -> int:
+    """Remote layout index for a model, from SelectorPlayingFragment.onCreate.
+
+    The layout decides which cmd 7 source keystrokes the unit understands, so
+    getting it wrong means sending a code the unit ignores.
+    """
+    if model_id in (59, 64):
+        return 9
+    if model_id in (0, 1, 2, 4, 6, 7):
+        return 0
+    if model_id in (3, 5):
+        return 1
+    if model_id == 8:
+        return 2
+    if model_id == 9:
+        return 3
+    if model_id in (10, 11, 12):
+        return 4
+    if model_id == 13:
+        return 5
+    if model_id in (15, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 36, 37, 38, 39,
+                    51, 53):
+        return 5
+    if model_id in (20, 27, 35):
+        return 2
+    if model_id in (28, 29, 30):
+        return 6
+    if model_id in (31, 33, 34, 42, 43, 52, 54, 55, 56):
+        return 9
+    if model_id == 32:
+        return 8 if region == 3 else (13 if region == 13 else 7)
+    if model_id in (40, 41):
+        return 10 if region in (1, 2, 3, 8, 14) else 11
+    if model_id == 44:
+        return 16
+    if model_id in (45, 48):
+        return 14
+    if model_id in (46, 47, 49, 50):
+        return 15 if region == 3 else 14
+    return 0
+
 MANUFACTURER = "Panasonic"
 
 MODEL_NAMES = {

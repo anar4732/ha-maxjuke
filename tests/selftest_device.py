@@ -248,6 +248,32 @@ async def run() -> None:
     check("input frame", transport.sent[-1],
           protocol.build_frame(protocol.CMD_SET_SELECTOR_CHANGE, bytes([8])))
 
+    # Model 32 / region 13 uses remote layout 13, where Bluetooth is
+    # (0x00, 0xA5).  A refused cmd 18 must fall back to that keystroke.
+    check("layout for model 32 region 13", device.remocon_type, 13)
+    check("remote code for Bluetooth",
+          protocol.source_code("Bluetooth", device.remocon_type),
+          (0x00, 0xA5))
+
+    transport.sent.clear()
+    await device.set_input("Bluetooth")
+    check("input frame is cmd 18", transport.sent[-1],
+          protocol.build_frame(protocol.CMD_SET_SELECTOR_CHANGE, bytes([5])))
+    device._handle_frames([protocol.build_frame(
+        protocol.RES_SELECTOR_CHANGE, bytes([protocol.SELECTOR_INVALID]))])
+    await settle()
+    check("refused input falls back to the remote keystroke",
+          transport.sent[-1], protocol.remocon_frame(0x00, 0xA5))
+
+    # The fallback is one-shot: the pending entry was consumed, so an
+    # unsolicited refusal must not push anything else onto the link.
+    transport.sent.clear()
+    device._handle_frames([protocol.build_frame(
+        protocol.RES_SELECTOR_CHANGE, bytes([protocol.SELECTOR_INVALID]))])
+    await settle()
+    check("refusal without a pending change sends nothing",
+          transport.sent, [])
+
     await settle()
     transport.sent.clear()
     await device.set_play_mode("Random")
