@@ -48,9 +48,14 @@ def _test_connection(address: str, channel: int) -> bool:
                                      connect_timeout=2.0,
                                      total_budget=TEST_BUDGET)
     except TransportError as exc:
-        _LOGGER.info("connection test to %s failed: %s", address, exc)
+        # WARNING on purpose: this is the only place that explains *why* the
+        # form says "cannot connect", and the message carries every transport's
+        # own reason (permissions, refused channels, budget exhausted, ...).
+        _LOGGER.warning("RFCOMM connection test to %s (channel %s) failed: %s",
+                        address, channel or "auto", exc)
         return False
     transport.close()
+    _LOGGER.info("RFCOMM connection test to %s succeeded", address)
     return True
 
 

@@ -76,6 +76,20 @@ class _BaseTransport:
         self._connect_timeout = connect_timeout
         self._should_stop = should_stop
         self._deadline = deadline
+        # One line per failed channel attempt, so the final error explains
+        # "refused" vs "timed out" instead of only showing the last channel.
+        self._causes: list[str] = []
+
+    def _cause(self, channel: int, reason: str) -> None:
+        line = f"ch{channel}: {reason}"
+        if line not in self._causes:
+            self._causes.append(line)
+
+    def _failure(self) -> TransportError:
+        seen = list(dict.fromkeys(self._causes))[:6]
+        detail = "; ".join(seen) if seen else "no channel attempted"
+        return TransportError(
+            f"no RFCOMM channel accepted {self._address}: {detail}")
 
     def _channels(self):
         """Yield the channels to try, honouring the stop signal and the budget."""
@@ -114,7 +128,6 @@ class _StdlibTransport(_BaseTransport):
     def connect(self) -> None:
         # Validate first so a typo cannot leave half-open resources behind.
         self._parse_address(self._address)
-        last_error: Exception | None = None
         for channel in self._channels():
             sock = socket.socket(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_RFCOMM)
             sock.settimeout(self._connect_timeout)
@@ -122,7 +135,7 @@ class _StdlibTransport(_BaseTransport):
                 sock.connect((self._address, channel))
             except OSError as exc:
                 sock.close()
-                last_error = exc
+                self._cause(channel, exc.strerror or str(exc))
                 LOG.debug("channel %s refused: %s", channel, exc)
                 continue
             sock.settimeout(None)
@@ -130,8 +143,7 @@ class _StdlibTransport(_BaseTransport):
             self._sock = sock
             LOG.info("RFCOMM connected on channel %s", channel)
             return
-        raise TransportError(
-            f"no RFCOMM channel accepted {self._address}: {last_error}")
+        raise self._failure()
 
     def send(self, data: bytes) -> None:
         sock = self._sock
@@ -232,7 +244,6 @@ class _LibcTransport(_BaseTransport):
         # leak one fd per channel attempt.
         self._sockaddr_rc(self._address, 0)
         lib = self._libc()
-        last_error: Exception | None = None
         for channel in self._channels():
             fd = lib.socket(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_RFCOMM)
             if fd < 0:
@@ -251,8 +262,9 @@ class _LibcTransport(_BaseTransport):
                         rc = self._wait_connect(lib, fd)
                 if rc != 0:
                     err = ctypes.get_errno()
-                    last_error = OSError(err, os.strerror(err))
-                    LOG.debug("channel %s refused: %s", channel, last_error)
+                    self._cause(channel, os.strerror(err))
+                    LOG.debug("channel %s refused: %s", channel,
+                              os.strerror(err))
                     continue
                 opened_ok = True
             finally:
@@ -266,8 +278,7 @@ class _LibcTransport(_BaseTransport):
                 self._fd = fd
             LOG.info("RFCOMM connected on channel %s (libc)", channel)
             return
-        raise TransportError(
-            f"no RFCOMM channel accepted {self._address}: {last_error}")
+        raise self._failure()
 
     def _wait_connect(self, lib, fd: int) -> int:
         deadline = time.monotonic() + self._connect_timeout
