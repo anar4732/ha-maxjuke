@@ -1,0 +1,42 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to a MAX Juke",
+        "description": "Enter the Bluetooth address of the speaker. The device must be paired with this machine first.",
+        "data": {
+          "name": "Name",
+          "address": "Bluetooth address",
+          "channel": "RFCOMM channel",
+          "poll_interval": "Poll interval (seconds)",
+          "volume_method": "Volume method"
+        },
+        "data_description": {
+          "channel": "0 scans the supported channels automatically. Set a fixed channel if auto detection fails.",
+          "volume_method": "auto picks the right method from the model, step sends up/down keys, absolute uses the direct volume command."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not open an RFCOMM connection to that address",
+      "invalid_address": "That is not a Bluetooth address, expected AA:BB:CC:DD:EE:FF",
+      "unknown": "Unexpected error"
+    },
+    "abort": {
+      "already_configured": "That speaker is already configured",
+      "already_in_progress": "That speaker is already being configured"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "MAX Juke options",
+        "data": {
+          "poll_interval": "Poll interval (seconds)",
+          "channel": "RFCOMM channel",
+          "volume_method": "Volume method"
+        }
+      }
+    }
+  }
+}
