@@ -908,7 +908,9 @@ class PlayState:
             return "Repeat all"
         if self.play_mode == PLAY_MODE_ONE_TRACK:
             return "Repeat one"
-        if self.play_mode in (PLAY_MODE_RANDOM, PLAY_MODE_ONE_ALBUM_RANDOM):
+        if self.play_mode == PLAY_MODE_ONE_ALBUM_RANDOM:
+            return "Random one"
+        if self.play_mode == PLAY_MODE_RANDOM:
             return "Random"
         return "Normal"
 

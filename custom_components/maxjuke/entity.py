@@ -15,8 +15,12 @@ class MaxJukeEntity(Entity):
     """Every entity points at the shared device object and follows its state."""
 
     _attr_should_poll = False
+    # Entity ids become ``number.<device>_volume`` instead of a bare
+    # ``number.volume`` that collides with every other integration.
+    _attr_has_entity_name = True
 
-    def __init__(self, device: MaxJukeDevice, key: str, name: str) -> None:
+    def __init__(self, device: MaxJukeDevice, key: str,
+                 name: str | None) -> None:
         self._device = device
         self._key = key
         self._attr_name = name

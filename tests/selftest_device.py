@@ -119,7 +119,7 @@ async def run() -> None:
         if request not in retried:
             failures.append(f"poll does not retry the missing request {request}")
 
-    async def settle(seconds: float = 0.6) -> None:
+    async def settle(seconds: float = 0.8) -> None:
         """Bursts sleep FRAME_GAP between frames; give the executor its time."""
         await asyncio.sleep(seconds)
         pending = [task for task in hass.tasks if not task.done()]
@@ -228,18 +228,79 @@ async def run() -> None:
     await settle()
     transport.sent.clear()
 
-    await device.set_volume(35)
-    check("step volume frames", len(transport.sent), 5)
+    soundset_get = protocol.get_soundset()
+
+    async def answer_reads(volume_of) -> None:
+        """Play the unit: answer every cmd 20 with the volume it would hold."""
+        answered = 0
+        for _ in range(400):
+            await asyncio.sleep(0.01)
+            reads = [f for f in transport.sent if f == soundset_get]
+            while answered < len(reads):
+                answered += 1
+                device._handle_frames([protocol.build_frame(
+                    protocol.RES_SOUNDSET,
+                    bytes([5, 4, 3, 32, volume_of(), 1, 6, 1]))])
+            if device._volume_task is None and answered:
+                return
+
+    def volume_steps() -> list[bytes]:
+        return [f for f in transport.sent if f != soundset_get]
+
+    # --- volume: one +/-1 keystroke per step, verified by a read at the end ---
+    seen: list[int | None] = []
+    device.add_listener(lambda: seen.append(device.get("volume")))
+    await asyncio.gather(device.set_volume(35), answer_reads(lambda: 35))
+    check("step volume frames", len(volume_steps()), 5)
     assert_valid_frames(transport.sent, "volume steps")
     check("volume state", device.get("volume"), 35)
+    check("volume walk is over", device._volume_busy, False)
+    # The slider must go to the wish and stay there, never chase the unit.
+    check("volume never bounced", sorted({v for v in seen if v}), [35])
 
+    # --- reports that lag behind the walk must not move the slider ---
+    await settle()
+    transport.sent.clear()
+    seen.clear()
+
+    async def lagging_pushes() -> None:
+        for lagging in (31, 32, 33):
+            await asyncio.sleep(0.12)
+            device._handle_frames([protocol.build_frame(
+                protocol.NOTIFY_LATEST_CONDITION,
+                bytes([0, lagging, 5, 1, 1, 0, 0, 1])
+                + b"x".ljust(32, b"\x00"))])
+
+    await asyncio.gather(device.set_volume(45), lagging_pushes(),
+                         answer_reads(lambda: 45))
+    check("lagging pushes were ignored", sorted({v for v in seen if v}), [45])
+    check("volume after lagging pushes", device.get("volume"), 45)
+
+    # --- a slider drag fires many calls: they share one walk ---
+    await settle()
+    transport.sent.clear()
+    await asyncio.gather(device.set_volume(20), device.set_volume(25),
+                         device.set_volume(18), answer_reads(lambda: 18))
+    check("drag ends on the last wish", device.get("volume"), 18)
+    check("drag walks straight down", len(volume_steps()), 27)
+
+    # --- the unit disagrees after the walk: walk again from its real value ---
+    await settle()
+    transport.sent.clear()
+    reported = iter([22, 20])           # the first read shows two lost steps
+    await asyncio.gather(device.set_volume(20),
+                         answer_reads(lambda: next(reported)))
+    check("volume recovered after a lost step", device.get("volume"), 20)
+
+    # --- cmd 40 models walk with the stepped value, like the application ---
     await settle()
     transport.sent.clear()
     device.volume_method = "absolute"
-    await device.set_volume(40)
-    check("absolute volume frame count", len(transport.sent), 1)
-    check("absolute volume payload",
-          protocol.frame_payload(transport.sent[0]), bytes([0x01, 40, 0x00]))
+    await asyncio.gather(device.set_volume(23), answer_reads(lambda: 23))
+    check("absolute volume payloads",
+          [protocol.frame_payload(f) for f in volume_steps()],
+          [bytes([0x01, 21, 0x00]), bytes([0x01, 22, 0x00]),
+           bytes([0x01, 23, 0x00])])
     device.volume_method = "step"
 
     await settle()
@@ -300,9 +361,11 @@ async def run() -> None:
     device._handle_frames([protocol.build_frame(
         protocol.RES_DJ_EFFECT, bytes([1, 4, 0, 0, 0, 12, 12, 1]))])
     await settle()
-    check("dj follow-up", transport.sent[-1],
+    check("dj follow-up", transport.sent[0],
           protocol.build_frame(protocol.CMD_NOTIFY_REMCON_CODE,
                                bytes([0x01, 0x86])))
+    check("dj re-read after the keystroke", transport.sent[-1],
+          protocol.build_frame(protocol.CMD_GET_DJ_EFFECT))
 
     await settle()
     transport.sent.clear()
@@ -315,9 +378,11 @@ async def run() -> None:
     device._handle_frames([protocol.build_frame(
         protocol.RES_KARAOKE_EFFECT, bytes([1, 0, 2, 6, 2, 0, 0, 0x3F]))])
     await settle()
-    check("karaoke follow-up", transport.sent[-1],
+    check("karaoke follow-up", transport.sent[0],
           protocol.build_frame(protocol.CMD_NOTIFY_REMCON_CODE,
                                bytes([0x01, 0x5B])))
+    check("karaoke re-read after the keystroke", transport.sent[-1],
+          protocol.build_frame(protocol.CMD_GET_KARAOKE_EFFECT))
     check("karaoke echo state", device.get("karaoke_echo"), 2)
 
     await settle()

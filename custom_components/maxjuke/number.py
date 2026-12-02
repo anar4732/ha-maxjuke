@@ -71,6 +71,17 @@ class MaxJukeNumber(MaxJukeEntity, NumberEntity):
             self._attr_entity_category = entity_category
 
     @property
+    def native_max_value(self) -> float:
+        # The level step is 0..9 for most DJ effects and a 24 semitone span
+        # for pitch shifter and harmonizer.
+        if self._key == "dj_level":
+            wide = self._device.get("dj_effect") in ("pitch shifter",
+                                                     "harmonizer")
+            return float(protocol.DJ_SEMITONE_MAX if wide
+                         else protocol.DJ_LEVEL_MAX)
+        return super().native_max_value
+
+    @property
     def native_value(self) -> float | None:
         value = self._device.get(self._key)
         if value is None:
@@ -96,7 +107,6 @@ class MaxJukeNumber(MaxJukeEntity, NumberEntity):
             await self._device.set_illum_option("illum_pattern", level)
             return
         if self._key == "dbass":
-            if await self._device.send(protocol.dbass_set(level)):
-                self._device.set("dbass", level)
+            await self._device.set_dbass(level)
             return
         _LOGGER.debug("no handler for number %s", self._key)

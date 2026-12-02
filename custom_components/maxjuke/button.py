@@ -71,6 +71,14 @@ class MaxJukeButton(MaxJukeEntity, ButtonEntity):
         self._build = build
 
     async def async_press(self) -> None:
+        # Volume keys go through the volume walk: repeated presses add up and
+        # the cmd 40 models get the command they actually understand.
+        if self._key == "volume_up":
+            await self._device.step_volume(1)
+            return
+        if self._key == "volume_down":
+            await self._device.step_volume(-1)
+            return
         sent = await self._device.send(self._build())
         if sent and self._key == "mute_toggle":
             self._device.set("mute", not bool(self._device.get("mute")))

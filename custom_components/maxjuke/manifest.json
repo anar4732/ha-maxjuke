@@ -1,12 +1,13 @@
 {
   "domain": "maxjuke",
   "name": "MAX Juke",
-  "codeowners": [],
+  "codeowners": ["@anar4732"],
   "config_flow": true,
-  "documentation": "https://github.com/local/ha-maxjuke",
+  "documentation": "https://github.com/anar4732/ha-maxjuke",
+  "issue_tracker": "https://github.com/anar4732/ha-maxjuke/issues",
   "integration_type": "device",
   "iot_class": "local_push",
   "loggers": ["custom_components.maxjuke"],
   "requirements": [],
-  "version": "1.0.0"
+  "version": "1.1.0"
 }

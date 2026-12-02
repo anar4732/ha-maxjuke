@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from homeassistant.components.media_player import (
+    MediaPlayerDeviceClass,
     MediaPlayerEntity,
     MediaPlayerEntityFeature,
     MediaPlayerState,
@@ -61,13 +62,14 @@ async def async_setup_entry(
 class MaxJukeMediaPlayer(MaxJukeEntity, MediaPlayerEntity):
     """The speaker as one media control card."""
 
-    _attr_name = "MAX Juke"
+    _attr_device_class = MediaPlayerDeviceClass.SPEAKER
     _attr_supported_features = SUPPORTED_FEATURES
     _attr_source_list = list(INPUT_OPTIONS)
     _attr_sound_mode_list = list(protocol.EQ_PRESET_NAMES.values())
 
     def __init__(self, device: MaxJukeDevice) -> None:
-        super().__init__(device, "media_player", "MAX Juke")
+        # No name: the main entity of the device carries the device's name.
+        super().__init__(device, "media_player", None)
 
     @property
     def state(self) -> MediaPlayerState | None:
@@ -132,10 +134,10 @@ class MaxJukeMediaPlayer(MaxJukeEntity, MediaPlayerEntity):
         await self._device.send(protocol.remocon_frame(*protocol.RC_SKIP_REW))
 
     async def async_volume_up(self) -> None:
-        await self._device.send(protocol.remocon_frame(*protocol.RC_VOLUME_UP))
+        await self._device.step_volume(1)
 
     async def async_volume_down(self) -> None:
-        await self._device.send(protocol.remocon_frame(*protocol.RC_VOLUME_DOWN))
+        await self._device.step_volume(-1)
 
     async def async_set_volume_level(self, volume: float) -> None:
         await self._device.set_volume(round(volume * 50))

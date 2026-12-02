@@ -73,6 +73,8 @@ class _BaseTransport:
                  deadline: float) -> None:
         self._address = address
         self._channel = channel
+        # The channel that actually accepted, filled in by connect().
+        self.channel = channel
         self._connect_timeout = connect_timeout
         self._should_stop = should_stop
         self._deadline = deadline
@@ -141,6 +143,7 @@ class _StdlibTransport(_BaseTransport):
             sock.settimeout(None)
             sock.setblocking(False)
             self._sock = sock
+            self.channel = channel
             LOG.info("RFCOMM connected on channel %s", channel)
             return
         raise self._failure()
@@ -276,6 +279,7 @@ class _LibcTransport(_BaseTransport):
             self._set_blocking(lib, fd, False)
             with self._fd_lock:
                 self._fd = fd
+            self.channel = channel
             LOG.info("RFCOMM connected on channel %s (libc)", channel)
             return
         raise self._failure()

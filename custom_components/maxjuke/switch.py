@@ -68,13 +68,11 @@ class MaxJukeSwitch(MaxJukeEntity, SwitchEntity):
             return
 
         if key == "surround":
-            if await self._device.send(protocol.surround_set(wanted)):
-                self._device.set("surround", wanted)
+            await self._device.set_surround(wanted)
             return
 
         if key == "dbass_beat":
-            if await self._device.send(protocol.dbass_beat_set(wanted)):
-                self._device.set("dbass_beat", wanted)
+            await self._device.set_dbass_beat(wanted)
             return
 
         if key in ("illumination_on", "music_sync"):

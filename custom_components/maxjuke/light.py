@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from homeassistant.components.light import ATTR_RGB_COLOR, ColorMode, LightEntity
+from homeassistant.components.light import (
+    ATTR_BRIGHTNESS,
+    ATTR_RGB_COLOR,
+    ColorMode,
+    LightEntity,
+)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -26,7 +31,6 @@ class MaxJukeLight(MaxJukeEntity, LightEntity):
     """The speaker's illumination as one RGB light."""
 
     _attr_should_poll = False
-    _attr_name = "Illumination"
     _attr_supported_color_modes = {ColorMode.RGB}
     _attr_color_mode = ColorMode.RGB
 
@@ -49,10 +53,10 @@ class MaxJukeLight(MaxJukeEntity, LightEntity):
 
     @property
     def brightness(self) -> int | None:
-        """No brightness control in the protocol: the unit only has the
-        separate illumination up/down buttons.  Returning a value would offer
-        a slider that silently snaps back."""
-        return None
+        """The unit has no brightness field, so the device scales the colour
+        it sends.  The value shown is the one last asked for."""
+        state = self._device.get("illumination") or {}
+        return int(state.get("brightness", 255))
 
     async def async_turn_on(self, **kwargs) -> None:
         payload = {"state": "ON"}
@@ -60,6 +64,8 @@ class MaxJukeLight(MaxJukeEntity, LightEntity):
             payload["rgb_color"] = list(kwargs[ATTR_RGB_COLOR])
         else:
             payload["rgb_color"] = list(self.rgb_color or (255, 255, 255))
+        payload["brightness"] = int(
+            kwargs.get(ATTR_BRIGHTNESS, self.brightness or 255))
         await self._device.set_illumination(payload)
 
     async def async_turn_off(self, **kwargs) -> None:

@@ -56,6 +56,9 @@ powered on while you set it up.
 
 ## Entities
 
+Entity ids follow the device name, for example `number.max_juke_volume` and
+`button.max_juke_power`.
+
 **Media player** — one native `media_player` with play/pause, stop,
 previous/next, volume, mute, source selection and the EQ preset as sound mode.
 Power is the separate **Power** button: the unit only has a toggle, so the card
@@ -73,10 +76,12 @@ cancel, BGM, mic EQ, illumination color.
 display, dimmer, sleep, setup, illumination brighter/dimmer, mute toggle and
 karaoke all effects off.
 
-**Light (1)** — RGB illumination. Note that the AKX families select their
-colour and switch illumination off with remote keystrokes rather than the RGB
-command, so the light entity is only guaranteed on the Type6 / T-MAX / Max2020
-families; the unit answers with a refusal elsewhere.
+**Light (1)** — RGB illumination. The unit has no brightness field, so
+the brightness slider dims by scaling the RGB value that is sent. Note that the
+AKX families select their colour and switch illumination off with remote
+keystrokes rather than the RGB command, so the light entity is only guaranteed
+on the Type6 / T-MAX / Max2020 families; the unit answers with a refusal
+elsewhere.
 
 **Sensors (6) and binary sensors (3)** — battery percentage, charging, AC power,
 play state, now playing, firmware, operation mode, plus diagnostics.
@@ -85,10 +90,18 @@ play state, now playing, firmware, operation mode, plus diagnostics.
 
 Old Bluetooth modules only accept `volume_up` / `volume_down` keystrokes
 (command 7). Newer modules (AKX320 / AKX520 / AKX730 / AKX930, MAX3600)
-accept an absolute value instead (command 40, payload
+accept the new value instead (command 40, payload
 `[0x01, volume, direction]`). The integration reads the model id from the
 device status and picks the right one; set `volume_method` to `step` or
 `absolute` to force it.
+
+Neither method jumps. Like the application, the integration walks to the target
+one step at a time (60 ms apart, with the stepped value on command 40 models),
+then reads the sound set back to confirm. While a walk runs, stale pushes and
+poll replies are ignored, so the slider goes to the value you picked and stays
+there. A slider drag, or several quick presses of volume up/down, collapses into
+one walk towards the latest value. If the unit ends up somewhere else (a lost
+step), the walk repeats from the value it reported.
 
 ## Protocol notes
 
@@ -114,7 +127,9 @@ AUX `00 9A`, radio `04 A4`); the log names the model and layout it picked.
 If the retry is also refused, the input really does not exist on your model —
 pick another one from the select.
 
-**`no RFCOMM channel accepted`** — set `channel` to `1`, then `2`, `3` and so
+**`no RFCOMM channel accepted`** — the channel that worked once is remembered
+for reconnects, so a full scan only happens on the first connection. If it
+keeps failing, set `channel` to `1`, then `2`, `3` and so
 on. The channel lives in the device's SDP record, which the application
 resolves but this integration scans for. The scan is capped: 20 seconds while
 the config form is open, 30 seconds for the background reconnect.

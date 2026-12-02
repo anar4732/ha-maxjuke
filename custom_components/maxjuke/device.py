@@ -35,6 +35,22 @@ CONNECT_TIMEOUT = 2.0
 # How long a send burst may wait for the link before giving up.
 SEND_GUARD_TIMEOUT = 10.0
 
+# Volume walk.  The application never jumps: it sends one +/-1 step every 60 ms
+# (the cmd 40 models included, with the stepped value) and re-reads the sound
+# set once it is done.  We do the same, then wait for in-flight pushes to drain
+# before trusting a read.
+VOLUME_STEP_GAP = 0.06
+VOLUME_SETTLE = 0.7
+VOLUME_READ_TIMEOUT = 3.0
+VOLUME_RETRIES = 2
+VOLUME_MAX_STEPS = 120
+# A change made through a keystroke is only visible after the unit applied it.
+REFRESH_DELAY = 0.5
+# cmd 25 normally waits for the whole start-up burst.  A model that never
+# answers one of the reads (cmd 13 on non-jukebox units, for instance) would
+# otherwise never get any push, so register anyway after this long.
+REGISTER_FALLBACK = 4.0
+
 # Every reply the start-up burst expects.  Notification registration waits for
 # this set because cmd 25 snapshots the values it is given.
 STARTUP_RESPONSES = frozenset({
@@ -123,6 +139,17 @@ class MaxJukeDevice:
         self._loop = hass.loop
         self._notifications_registered = False
         self._startup_replies: set[int] = set()
+        # Volume: the value the unit really has (as far as we know) versus the
+        # value the user asked for.  While a walk runs, reports from the unit
+        # are ignored so they cannot drag the slider back.
+        self._volume_actual: int | None = None
+        self._volume_target: int | None = None
+        self._volume_busy = False
+        self._volume_task: asyncio.Task | None = None
+        self._volume_read: asyncio.Future | None = None
+        self._timers: dict[str, asyncio.TimerHandle] = {}
+        self._found_channel = 0
+        self._connect_warned = False
 
     # ------------------------------------------------------------------ #
     # listeners
@@ -195,6 +222,10 @@ class MaxJukeDevice:
     def stop(self) -> None:
         """Tear the link down.  Safe to call from any thread."""
         self._stop.set()
+        try:
+            self._loop.call_soon_threadsafe(self._cancel_async)
+        except RuntimeError:
+            pass                    # loop already closed, nothing to cancel
         thread = self._thread
         if thread and thread.is_alive():
             # Let the reader leave recv()/connect() before anything is closed,
@@ -202,6 +233,38 @@ class MaxJukeDevice:
             thread.join(timeout=5.0)
         self._close_transport()
         self._set_connected(False)
+
+    def _cancel_async(self) -> None:
+        """Runs on the loop: drop the volume walk and every pending timer."""
+        for handle in self._timers.values():
+            handle.cancel()
+        self._timers.clear()
+        task = self._volume_task
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _call_later(self, key: str, delay: float,
+                    func: Callable[[], None]) -> None:
+        """Run ``func`` on the loop after ``delay``; a newer call with the same
+        key replaces the older one, so a burst of changes costs one refresh."""
+        old = self._timers.pop(key, None)
+        if old is not None:
+            old.cancel()
+
+        def _fire() -> None:
+            self._timers.pop(key, None)
+            if not self._stop.is_set():
+                func()
+
+        self._timers[key] = self._loop.call_later(delay, _fire)
+
+    def _refresh_later(self, key: str, *frames: bytes,
+                       delay: float = REFRESH_DELAY) -> None:
+        """Re-read state shortly after a keystroke, so the entity shows what
+        the unit really did instead of waiting for the next poll."""
+        self._call_later(
+            key, delay,
+            lambda: self.hass.async_create_task(self.send(list(frames))))
 
     def _set_connected(self, value: bool) -> None:
         if self.connected == value:
@@ -253,10 +316,15 @@ class MaxJukeDevice:
 
     def _open_link(self) -> bool:
         """Connect and announce it.  Returns False when nothing came up."""
+        # A scan costs up to 30 s per attempt.  Once a channel worked it is the
+        # speaker's SDP channel for good, so reconnects go straight to it.
+        wanted = self.channel or self._found_channel
         try:
-            _LOGGER.info("connecting RFCOMM to %s", self.address)
+            _LOGGER.log(logging.DEBUG if self._connect_warned else logging.INFO,
+                        "connecting RFCOMM to %s (channel %s)", self.address,
+                        wanted or "auto")
             self._transport = create_transport(
-                self.address, self.channel,
+                self.address, wanted,
                 connect_timeout=CONNECT_TIMEOUT,
                 # A scan across 16 channels can take a while; let stop() cut it
                 # short instead of leaving a zombie thread behind.
@@ -267,9 +335,15 @@ class MaxJukeDevice:
             self._set_connected(False)
             return False
         except TransportError as exc:
-            _LOGGER.warning("RFCOMM connect failed: %s", exc)
+            # A powered-off speaker fails every 5 to 35 seconds: say so once.
+            level = logging.DEBUG if self._connect_warned else logging.WARNING
+            _LOGGER.log(level, "RFCOMM connect failed: %s", exc)
+            self._connect_warned = True
             self._set_connected(False)
             return False
+        self._connect_warned = False
+        if not self.channel:
+            self._found_channel = int(getattr(self._transport, "channel", 0) or 0)
         if self._stop.is_set():
             # stop() ran while we were connecting: do not resurrect the link.
             self._close_transport()
@@ -344,22 +418,31 @@ class MaxJukeDevice:
         finally:
             self._send_guard.release()
 
-    async def send_after_get(self, command: int, frame: bytes) -> bool:
-        """Queue ``frame`` to follow the reply of ``command``.
+    async def send_after_get(self, command: int, *frames: bytes) -> bool:
+        """Queue ``frames`` to follow the reply of ``command``.
 
         The application always reads a value before it changes it and the unit
-        appears to expect the same order, so the keystroke only goes out once
-        the matching response arrived.
+        appears to expect the same order, so the keystrokes only go out once
+        the matching response arrived.  Each frame stays a frame of its own, so
+        the burst keeps its gap between them.
         """
         with self._send_lock:
-            self._pending.setdefault(command, []).append(frame)
+            self._pending.setdefault(command, []).extend(frames)
         if await self.send(protocol.build_frame(command)):
             return True
         with self._send_lock:
             queue = self._pending.get(command)
-            if queue is not None and frame in queue:
-                queue.remove(frame)
+            if queue is not None:
+                for frame in frames:
+                    if frame in queue:
+                        queue.remove(frame)
         return False
+
+    async def _send_queued(self, request: int, frames: list[bytes]) -> None:
+        """Release a read-before-write follow-up, then read the value again:
+        the first reply carried the state from before the keystroke."""
+        if await self.send(frames):
+            self._refresh_later(f"get{request}", protocol.build_frame(request))
 
     # ------------------------------------------------------------------ #
     # inbound
@@ -368,7 +451,31 @@ class MaxJukeDevice:
         """Runs on the event loop right after the socket came up."""
         self._notifications_registered = False
         self._startup_replies.clear()
+        # What we knew about the volume belongs to the old link.
+        self._volume_actual = None
         self.hass.async_create_task(self.send(self.startup_sequence()))
+        self._call_later("register", REGISTER_FALLBACK, self._register_fallback)
+
+    def _register_notifications(self) -> None:
+        self._notifications_registered = True
+        self.hass.async_create_task(
+            self.send(self.register_for_notifications()))
+
+    def _register_fallback(self) -> None:
+        """Register even though a start-up reply is missing, as long as the
+        replies that carry volume and selector did arrive."""
+        if self._notifications_registered or not self.connected:
+            return
+        have_state = (protocol.RES_GENERAL_STATUS in self._startup_replies
+                      or protocol.RES_GET_MAIN_UNIT_SETTING
+                      in self._startup_replies)
+        if have_state:
+            _LOGGER.debug("start-up replies missing %s, registering anyway",
+                          sorted(STARTUP_RESPONSES - self._startup_replies))
+            self._register_notifications()
+        else:
+            self._call_later("register", REGISTER_FALLBACK,
+                             self._register_fallback)
 
     def startup_sequence(self) -> list[bytes]:
         """Mirror MainActivity / DeviceListFragment's start-up order."""
@@ -402,6 +509,7 @@ class MaxJukeDevice:
             protocol.get_soundset(),
             protocol.get_battery_status(),
             protocol.get_main_unit_setting(protocol.GET_SETTING_BASIC),
+            protocol.get_main_unit_setting(protocol.GET_SETTING_ILLUM),
             # Effect state is otherwise only read once at start-up, so remote
             # and application changes would never show up here.
             protocol.get_dj_effect(),
@@ -447,21 +555,19 @@ class MaxJukeDevice:
         self._startup_replies.add(command)
         if (not self._notifications_registered
                 and STARTUP_RESPONSES <= self._startup_replies):
-            self._notifications_registered = True
-            self.hass.async_create_task(
-                self.send(self.register_for_notifications()))
+            self._register_notifications()
 
         # Release a queued follow-up, but only the one this reply answers.
+        request = protocol.RESPONSE_TO_REQUEST.get(command)
         with self._send_lock:
             if command == protocol.RES_ERROR_MSG:
                 # The read failed, so the queued keystroke must not go out.
                 self._pending.clear()
                 queued: list[bytes] = []
             else:
-                queued = self._pending.pop(
-                    protocol.RESPONSE_TO_REQUEST.get(command), [])
-        if queued:
-            self.hass.async_create_task(self.send(queued))
+                queued = self._pending.pop(request, [])
+        if queued and request is not None:
+            self.hass.async_create_task(self._send_queued(request, queued))
 
     def _dispatch_frame(self, command: int, frame: bytes) -> None:
         if command == protocol.RES_DEVICE_STATUS:
@@ -494,8 +600,14 @@ class MaxJukeDevice:
             self._on_selector_change(frame)
         elif command == protocol.RES_CUSTOM_COMMAND:
             if protocol.u8(protocol.frame_payload(frame), 0) == protocol.CUSTOM_BUSY:
-                _LOGGER.info("the unit rejected the volume set, re-reading")
-                self.hass.async_create_task(self.send(protocol.get_soundset()))
+                if self._volume_busy:
+                    # The walk reads the real value when it is done and walks
+                    # again if this step was lost.
+                    _LOGGER.debug("the unit rejected a volume step")
+                else:
+                    _LOGGER.info("the unit rejected the volume set, re-reading")
+                    self.hass.async_create_task(
+                        self.send(protocol.get_soundset()))
         elif command not in {
             protocol.RES_ERROR_MSG, protocol.RES_FTP_START_ERROR_MSG,
             protocol.RES_MEMORY_SIZE, protocol.RES_EVENT_STATUS,
@@ -538,6 +650,9 @@ class MaxJukeDevice:
         sound = protocol.parse_soundset(frame)
         if sound is None:
             return
+        pending = self._volume_read
+        if pending is not None and not pending.done():
+            pending.set_result(max(0, min(50, sound.volume)))
         self._set_volume(sound.volume)
         self.set("bass", sound.bass_db)
         self.set("mid", sound.mid_db)
@@ -610,9 +725,17 @@ class MaxJukeDevice:
             self.set("input", name)
 
     def _set_volume(self, volume: int | None) -> None:
-        if volume is None:
+        """Take a volume the unit reported (poll, push or reply).
+
+        While a walk is running the reports lag behind the keystrokes, so they
+        are dropped: the walk owns the value and reads the unit itself when it
+        is done.
+        """
+        if volume is None or self._volume_busy:
             return
-        self.set("volume", max(0, min(50, volume)))
+        volume = max(0, min(50, volume))
+        self._volume_actual = volume
+        self.set("volume", volume)
 
     # ------------------------------------------------------------------ #
     # actions used by the entities
@@ -626,27 +749,122 @@ class MaxJukeDevice:
         return self.model_id in NEW_BT_MODULE_MODELS if self.model_id else False
 
     async def set_volume(self, target: int) -> None:
+        """Move the volume to ``target`` and return once the unit confirmed it.
+
+        Every call only records the wanted value.  One worker owns the link
+        and walks towards the latest target, so a slider drag that fires a
+        dozen calls produces one smooth walk instead of a dozen overlapping
+        ones that each start from a stale value.
+        """
         target = max(0, min(50, int(target)))
-        current = int(self.get("volume") or 0)
-        if current == target:
-            return
-        if self.absolute_volume:
-            sent = await self.send(
-                protocol.set_custom_volume(target, target < current))
+        self._volume_target = target
+        task = self._volume_task
+        if task is None or task.done():
+            known = self._volume_actual
+            if known is None:
+                known = self.get("volume")
+            if known is not None and int(known) == target:
+                return
+            self._volume_busy = True
+            # Show the wish at once and keep it there, so the slider does not
+            # chase the unit's intermediate values.
+            self.set("volume", target)
+            task = self.hass.async_create_task(self._volume_worker())
+            self._volume_task = task
         else:
-            frames: list[bytes] = []
-            value, guard = current, 0
-            while value != target and guard < 60:
-                up = target > value
-                frames.append(protocol.remocon_frame(
-                    *protocol.RC_VOLUME_UP if up else protocol.RC_VOLUME_DOWN))
-                value += 1 if up else -1
-                guard += 1
-            sent = await self.send(frames)
-        # Only claim the new value when it actually reached the link, otherwise
-        # the next poll snaps the slider back.
-        if sent:
-            self._set_volume(target)
+            self.set("volume", target)
+        # Shielded: a caller that goes away must not cancel the walk.
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                return
+            raise
+
+    async def step_volume(self, delta: int) -> None:
+        """Volume up/down by ``delta``; repeated presses add up."""
+        if self._volume_busy and self._volume_target is not None:
+            base = self._volume_target
+        else:
+            base = int(self.get("volume") or 0)
+        await self.set_volume(base + delta)
+
+    async def _volume_worker(self) -> None:
+        """Walk to the latest target, then check what the unit really has."""
+        try:
+            retries = 0
+            while True:
+                if self._volume_actual is None:
+                    # First walk, or the link was re-opened in between.
+                    self._volume_actual = await self._read_volume()
+                    if self._volume_actual is None:
+                        return
+                if not await self._walk_volume():
+                    return
+                await asyncio.sleep(VOLUME_SETTLE)
+                wanted = self._volume_target
+                if wanted != self._volume_actual:
+                    continue            # a newer wish arrived while settling
+                actual = await self._read_volume()
+                if actual is None:
+                    return              # unreadable: keep what we believe
+                self._volume_actual = actual
+                if actual == self._volume_target:
+                    return
+                if self._volume_target != wanted:
+                    continue            # moved again while we were reading
+                retries += 1
+                if retries > VOLUME_RETRIES:
+                    _LOGGER.warning(
+                        "volume stays at %s, wanted %s", actual,
+                        self._volume_target)
+                    return
+                _LOGGER.debug("volume is %s, wanted %s, walking again",
+                              actual, self._volume_target)
+        finally:
+            self._volume_busy = False
+            self._volume_task = None
+            # End on the truth: equal to the wish when it worked, the unit's
+            # own value when it did not.
+            if self._volume_actual is not None:
+                self.set("volume", self._volume_actual)
+
+    async def _walk_volume(self) -> bool:
+        """Send +/-1 steps until the unit should be at the target.
+
+        The target is re-read on every step so a new wish redirects the walk.
+        Returns False when the link refused a frame.
+        """
+        for _ in range(VOLUME_MAX_STEPS):
+            target = self._volume_target
+            current = self._volume_actual
+            if target is None or current is None or current == target:
+                return True
+            up = target > current
+            value = current + (1 if up else -1)
+            if self.absolute_volume:
+                frame = protocol.set_custom_volume(value, not up)
+            else:
+                frame = protocol.remocon_frame(
+                    *(protocol.RC_VOLUME_UP if up else protocol.RC_VOLUME_DOWN))
+            if not await self.send(frame):
+                return False
+            self._volume_actual = value
+            await asyncio.sleep(VOLUME_STEP_GAP)
+        return True
+
+    async def _read_volume(self) -> int | None:
+        """Ask for the sound set and return its volume, or None on timeout."""
+        future = asyncio.get_running_loop().create_future()
+        self._volume_read = future
+        try:
+            if not await self.send(protocol.get_soundset()):
+                return None
+            return await asyncio.wait_for(future, VOLUME_READ_TIMEOUT)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            self._volume_read = None
 
     async def set_input(self, name: str) -> None:
         selector = next((value for value, label in protocol.SELECTOR_NAMES.items()
@@ -672,6 +890,11 @@ class MaxJukeDevice:
         pending, self._pending_input = self._pending_input, None
         if result == protocol.SELECTOR_OK:
             _LOGGER.debug("input change accepted")
+            self._refresh_later("selector",
+                                protocol.get_general_status(),
+                                protocol.get_main_unit_setting(
+                                    protocol.GET_SETTING_BASIC),
+                                delay=1.0)
             return
         name = pending[0] if pending else "?"
         selector = pending[1] if pending else -1
@@ -711,6 +934,7 @@ class MaxJukeDevice:
         index = {"bass": 0, "mid": 1, "treble": 2}[band]
         if await self.send(protocol.eq_band_set(index, max(0, min(8, level)))):
             self.set(band, max(-4, min(4, level - 4)))
+            self.refresh_soundset()
 
     async def set_eq_preset(self, name: str) -> None:
         preset = next((index for index, label in protocol.EQ_PRESET_NAMES.items()
@@ -720,6 +944,27 @@ class MaxJukeDevice:
             return
         if await self.send(protocol.eq_preset_set(preset)):
             self.set("eq_preset", name)
+            # A preset moves bass, mid and treble too.
+            self.refresh_soundset()
+
+    def refresh_soundset(self) -> None:
+        """Read the sound set again shortly (bursts of changes cost one read)."""
+        self._refresh_later("soundset", protocol.get_soundset())
+
+    async def set_surround(self, enabled: bool) -> None:
+        if await self.send(protocol.surround_set(enabled)):
+            self.set("surround", enabled)
+            self.refresh_soundset()
+
+    async def set_dbass(self, level: int) -> None:
+        if await self.send(protocol.dbass_set(level)):
+            self.set("dbass", level)
+            self.refresh_soundset()
+
+    async def set_dbass_beat(self, enabled: bool) -> None:
+        if await self.send(protocol.dbass_beat_set(enabled)):
+            self.set("dbass_beat", enabled)
+            self.refresh_soundset()
 
     async def set_dj_effect(self, name: str) -> None:
         effect = {
@@ -767,8 +1012,7 @@ class MaxJukeDevice:
             guard += 1
         if frames:
             # See set_dj_effect: the reply arrives before the keystroke lands.
-            await self.send_after_get(protocol.CMD_GET_DJ_EFFECT,
-                                      b"".join(frames))
+            await self.send_after_get(protocol.CMD_GET_DJ_EFFECT, *frames)
 
     async def set_karaoke(self, key: str, value: Any) -> None:
         frame: bytes | None = None
@@ -805,9 +1049,13 @@ class MaxJukeDevice:
         on = str(payload.get("state", "ON")).upper() == "ON"
         red, green, blue = (int(color[0]) & 0xFF, int(color[1]) & 0xFF,
                             int(color[2]) & 0xFF)
+        brightness = max(1, min(255, int(payload.get("brightness", 255))))
         if on:
+            # The unit has no brightness field, so dim by scaling the colour.
+            scale = brightness / 255
             sent = await self.send(protocol.illum_rgb(
-                red, green, blue, bool(self.get("music_sync"))))
+                round(red * scale), round(green * scale), round(blue * scale),
+                bool(self.get("music_sync"))))
         else:
             sent = await self.send(protocol.illum_on_off(False))
         if not sent:
@@ -815,7 +1063,7 @@ class MaxJukeDevice:
         self.set("illumination", {
             "state": "ON" if on else "OFF",
             "color_mode": "rgb",
-            "brightness": 255,
+            "brightness": brightness,
             "rgb_color": [red, green, blue],
         })
         self.set("illumination_on", on)
